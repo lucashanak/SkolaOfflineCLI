@@ -1,4 +1,4 @@
 token*
 credentials
 skolaofflinecli
-__pycache__/*
+__pycache__/

@@ -1,180 +1,162 @@
-import requests
-import token_handler
-import user_handler
-import time
+"""Rozvrh: stažení týdne a převod na strukturu pro tisk."""
+
 import datetime
-import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+import api
+
+# Původní hodina, kterou nahradilo suplování nebo akce – do rozvrhu nepatří.
+REPLACED_TYPES = {"SUPLOVANA"}
+# Typy, které chceme v tabulce označit jako změnu oproti stálému rozvrhu.
+CHANGED_TYPES = {"SUPLOVANI"}
 
 
-# vrací datum ve vhodném formátu pro api, nastaví date_from na pondělí aktuálního týdne
-# pokud je víkend na pondělí příštího týdne
-def date_from():
-    today = datetime.date.today()
-    # today += datetime.timedelta(days=7)
-    if today.weekday() >= 5:  # Saturday or Sunday
-        next_monday = today + datetime.timedelta(days=(7 - today.weekday()))
-        return formated_date(next_monday.strftime("%Y-%m-%d"))
-    else:
-        last_monday = today - datetime.timedelta(days=today.weekday())
-        return formated_date(last_monday.strftime("%Y-%m-%d"))
+@dataclass
+class Period:
+    """Vyučovací hodina dne (sloupec rozvrhu)."""
+
+    id: str
+    caption: str
+    begin: str = ""
+    end: str = ""
 
 
-# vrací datum příštího pátku ve vhodném formátu pro api
-def date_to():
-    today = datetime.date.today()
-    today += datetime.timedelta(days=7)
-    next_friday = today + datetime.timedelta(days=(4 - today.weekday() + 7) % 7)
-    return formated_date(next_friday.strftime("%Y-%m-%d"))
-
-
-# formátuje datum pro API
-def formated_date(date):
-    return time.strftime("%Y-%m-%dT%H:%M:%S.000", time.strptime(date, "%Y-%m-%d"))
-
-
-# getter rozvrhu z API, vrací parsnutý rozvrh jako list
-def get_timetable(user):
-    r = requests.get(
-        "https://aplikace.skolaonline.cz/solapi/api/v1/timeTable",
-        params={
-            "studentId": user.personid,
-            "dateFrom": date_from(),
-            "dateTo": date_to(),
-            "schoolYearId": user.school_year_id,
-        },
-        headers={"Authorization": f"Bearer {token_handler.get_token_from_file()}"},
-    )
-    # if unauthorized or bad credentials tries to get a new token from the refresh token
-    if r.status_code == 401 or r.status_code == 400:
-        token_handler.token_login()
-        r = requests.get(
-            "https://aplikace.skolaonline.cz/solapi/api/v1/timeTable",
-            params={
-                "studentId": user.personid,
-                "dateFrom": date_from(),
-                "dateTo": date_to(),
-                "schoolYearId": user.school_year_id,
-            },
-        )
-        if r.status_code == 401 or r.status_code == 400:
-            raise Exception(
-                "Something about your login went wrong. Check your credentials."
-            )
-
-    # print(r.status_code)
-    timetable = timetable_week_parser(r.text)
-
-    return timetable
-
-
-# parser pro json rozvrhu, vrací list listů, kde každý list obsahuje rozvrh pro jeden den
-def timetable_week_parser(timetable):
-    timetable = json.loads(timetable)
-    monday = timetable_day_parser(timetable["days"][0])
-    tuesday = timetable_day_parser(timetable["days"][1])
-    wednesday = timetable_day_parser(timetable["days"][2])
-    thursday = timetable_day_parser(timetable["days"][3])
-    friday = timetable_day_parser(timetable["days"][4])
-
-    return [monday, tuesday, wednesday, thursday, friday]
-
-
-# parser pro json jednotlivých dnů rozvrhu, vrací list hodin
-def timetable_day_parser(day):
-    day = day["schedules"]
-    lessons = []
-    for lesson in day:
-        less = lesson_parser(lesson)
-        if less.lesson_type == "SUPLOVANA":
-            continue
-        lessons.append(less)
-
-    return lessons
-
-
-# dataclass pro hodinu
 @dataclass
 class Lesson:
     lesson_from: str = None
     lesson_to: str = None
     lesson_type: str = None
+    type_name: str = None
     subject_abbrev: str = None
     subject_name: str = None
-    classroom: str = None
     classroom_abbrev: str = None
-    teacher: str = None
     teacher_abbr: str = None
-    lesson_order: int = None
     lesson_title: str = None
     lesson_description: str = None
+    begin: str = ""
+    changed: bool = False
+
+    @property
+    def is_event(self):
+        return not self.subject_abbrev and not self.subject_name
 
 
-# parser pro json hodiny, vrací hodinu, extra kontroluje SKOLNI_AKCE
+@dataclass
+class Day:
+    date: datetime.date
+    lessons: list = field(default_factory=list)
+
+
+@dataclass
+class Timetable:
+    periods: list = field(default_factory=list)
+    days: list = field(default_factory=list)
+
+
+def week_range(today=None, week_offset=0):
+    """Pondělí a pátek zobrazovaného týdne.
+
+    O víkendu se bere následující týden. ``week_offset`` posouvá o celé týdny.
+    """
+    today = today or datetime.date.today()
+    monday = today - datetime.timedelta(days=today.weekday())
+    if today.weekday() >= 5:
+        monday += datetime.timedelta(days=7)
+    monday += datetime.timedelta(weeks=week_offset)
+    return monday, monday + datetime.timedelta(days=4)
+
+
+def get_timetable(student_id, school_year_id=None, week_offset=0, today=None):
+    """Stáhne a rozparsuje rozvrh žáka pro jeden týden."""
+    monday, friday = week_range(today, week_offset)
+    data = api.get(
+        "timeTable",
+        {
+            "StudentId": student_id,
+            "DateFrom": api.api_date(monday),
+            "DateTo": api.api_date(friday),
+            "SchoolYearId": school_year_id,
+        },
+    )
+    return timetable_week_parser(data, monday, friday)
+
+
+def _hhmm(text):
+    parsed = api.parse_date(text)
+    return parsed.strftime("%H:%M") if parsed else ""
+
+
+def _join(items, key):
+    values = []
+    for item in items or []:
+        value = item.get(key) or item.get("name") or item.get("displayName")
+        if value and value not in values:
+            values.append(value)
+    return ", ".join(values) or None
+
+
+def timetable_week_parser(data, date_from=None, date_to=None):
+    """Převede odpověď ``GET /v1/timeTable`` na :class:`Timetable`.
+
+    Dny se párují podle data, ne podle pořadí – API může vrátit víc i míň dní,
+    než kolik jich týden má.
+    """
+    periods = [
+        Period(
+            str(item["id"]),
+            str(item.get("caption") or item["id"]),
+            _hhmm(item.get("beginTime")),
+            _hhmm(item.get("endTime")),
+        )
+        for item in data.get("lessons") or []
+    ]
+
+    days = []
+    for raw_day in data.get("days") or []:
+        parsed = api.parse_date(raw_day.get("date"))
+        if parsed is None:
+            continue
+        date = parsed.date()
+        if date_from and date < date_from:
+            continue
+        if date_to and date > date_to:
+            continue
+        days.append(Day(date, timetable_day_parser(raw_day)))
+    days.sort(key=lambda day: day.date)
+    return Timetable(periods, days)
+
+
+def timetable_day_parser(day):
+    lessons = []
+    for raw in day.get("schedules") or []:
+        lesson = lesson_parser(raw)
+        if lesson.lesson_type in REPLACED_TYPES:
+            continue
+        lessons.append(lesson)
+    return lessons
+
+
 def lesson_parser(hodina):
+    """Jedna položka rozvrhu – běžná hodina i školní akce bez předmětu."""
+    hour_type = hodina.get("hourType") or {}
+    subject = hodina.get("subject") or {}
     lesson = Lesson()
-    if hodina["hourType"]["id"] == "SKOLNI_AKCE":
-        # pass
-        # print()
-        # print(hodina)
-        # print()
-        lesson.lesson_type = "SKOLNI_AKCE"
-        lesson.lesson_abbrev = "SKOLNI_AKCE"
-        # lesson.lesson_from = hodina['lessonIdFrom']
-        try:
-            lesson.lesson_to = int(hodina["lessonIdTo"])
-        except:
-            lesson.lesson_to = 0
-        # lesson.lesson_to = hodina['lessonIdTo']
-        try:
-            lesson.lesson_from = int(hodina["lessonIdTo"])
-        except:
-            lesson.lesson_from = 0
-
-        lesson.lesson_title = hodina["title"]
-        lesson.classroom_abbrev = lesson.lesson_title
-        try:
-            lesson.lesson_description = hodina["description"]
-        except:
-            lesson.lesson_description = "Lesson description"
-            # pass
-
-        return lesson
-
-    lesson.lesson_from = hodina["lessonIdFrom"]
-    lesson.lesson_to = hodina["lessonIdTo"]
-    lesson.lesson_type = hodina["hourType"]["id"]
-    lesson.subject_abbrev = hodina["subject"]["abbrev"]
-    # lesson.subject_name = hodina['subject']['name']
-    # lesson.classroom = hodina['rooms'][0]['name'] # may (and will) fuck up [0]
-    lesson.classroom_abbrev = hodina["rooms"][0]["abbrev"]
-    # lesson.teacher = hodina['teachers'][0]['displayName'] # -//-
-    lesson.teacher_abbr = hodina["teachers"][0]["abbrev"]
-    lesson.lesson_order = hodina["detailHours"][0]["order"]  # -//-
-
+    lesson.lesson_type = hour_type.get("id")
+    lesson.type_name = hour_type.get("description") or hour_type.get("displayName")
+    lesson.changed = lesson.lesson_type in CHANGED_TYPES
+    lesson.lesson_from = _text(hodina.get("lessonIdFrom"))
+    lesson.lesson_to = _text(hodina.get("lessonIdTo")) or lesson.lesson_from
+    if lesson.lesson_from is None:
+        lesson.lesson_from = lesson.lesson_to
+    lesson.begin = _hhmm(hodina.get("beginTime"))
+    lesson.subject_abbrev = subject.get("abbrev") or subject.get("name")
+    lesson.subject_name = subject.get("name")
+    lesson.classroom_abbrev = _join(hodina.get("rooms"), "abbrev")
+    lesson.teacher_abbr = _join(hodina.get("teachers"), "abbrev")
+    lesson.lesson_title = hodina.get("title")
+    lesson.lesson_description = hodina.get("description")
     return lesson
 
 
-# class delUser():
-#     def __init__(self):
-#         self.personid = "E2196244"
-#         self.school_year_id = "E22086"
-
-
-def main():
-    # timetable = timetable_week_parser(open('timetable_response.json', 'r').read())
-    # for x, day in enumerate(timetable):
-    #     # print(day)
-    #     for lesson in timetable[x]:
-    #         print(lesson.subject_abbrev, end='\t')
-
-    #     print()
-    # pass
-    user = user_handler.User()
-    print("Timetable")
-    out = get_timetable(user)
-    print(out)
-
-
-if __name__ == "__main__":
-    main()
+def _text(value):
+    return None if value is None or value == "" else str(value)

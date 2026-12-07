@@ -2,39 +2,57 @@
 SkolaOffline is our project which is an unnoficial client for Skola Online. This is the command line interface for the project written in python. The program uses the default endpoint https://aplikace.skolaonline.cz/ so we are sorry for the students from Plzeň.  We decided to write the cli in order to figure out what is necessary for the full version [coming soon™](https://github.com/SkolaOffline/skolaoffline). 
 
 ## Installation
-To install the cli, you need to have python installed on your computer. You can download the latest version of python [here](https://www.python.org/downloads/). After you have installed python, download the zip file from github and extract it. Open a terminal in the folder where you extracted the files and run the following command:
+You need Python 3.9 or newer. Download or clone the repository, open a terminal in its folder and install the dependencies (a virtual environment keeps your system clean):
 
-```pip install -r "_Path_to_requirements.txt"```
+```
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt      # Windows: .venv\Scripts\pip
+```
 
-This will install the required dependecies for the cli. You can of course install the packages to a venv if you want to keep your system clean. After you have installed the dependencies, you can start using the cli.
+## Login
+Access to [Skola Online](https://www.skolaonline.cz/) is provided by your school. Both **student and parent accounts** work. Create a file called `credentials` (no extension) next to `main.py`:
 
-## Usage
-Before you can use the cli, you need to save your credentials. In order to get your credentials you need to have an account at [Skola Online](https://www.skolaonline.cz/). The access to this system is provided by your school. You can login by creating a file called ```credentials``` without any file extension in the same folder as the cli. The file should contain the following
-    
 ```
 Your_Username
 Your_Password
 ```
 
-This will get the access and refresh tokens automatically whenever the request fails and save them in a file called token. If you logged in previously, you can skip this step and the cli should try to login automatically using the refresh token. The credentials file is highly encouraged because if you login on another device, the refresh token is deemend invalid by the server and you need to login again.
+Alternatively set the environment variables `SKOLAONLINE_USERNAME` and `SKOLAONLINE_PASSWORD`.
 
-After you have logged in, you can start using the cli by appending the arguments to the command ```.\main.py```. The available commands are listed below.
+The access and refresh tokens are stored in a file called `token` (readable only by you) and renewed automatically: first with the refresh token, then with your credentials. Logging in on another device invalidates the refresh token, which is why keeping the credentials around is recommended. Both files are in `.gitignore` - never commit them.
 
-| Command   | Arguments            | Description                                                                                                                                                                   |
-|-----------|-------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Help      | --help or -h      | Shows you a brief help menu similar to this with all available commands.                                                                                                      |
-| Timetable | --timetable or -t | Shows a timetable for the present week or following week if it is weekend.  The timetable is shown in a table.                                                                |
-| Marks     | --marks or -m     | Shows marks for each subject in a table with averages.  Shows marks for the current semester.                                                                                 |
-| Absences  | --absences or -a  | Shows your absences in three tables.  First is a table of absences by the dates. Second shows absences in subjects. Third is total absences. All are in the present semester. |
-| Messages  | --messages or -z  | Shows a brief table of messages with index numbers.  If you want to see a text of a message use method bellow.                                                                |
-| Message   | --message <index_number> or -k <index_number>  | Shows the message with content based on the index number obtained in method above.                                                                                            |
-| Report    | --report or -r    | Shows all of your reports from each semester.                                                                                                                                 |                                                                                                                        |
+Schools running on their own instance (e.g. Plzeň) can point the client elsewhere with `SKOLAONLINE_URL`, e.g. `SKOLAONLINE_URL=https://skola.plzen-edu.cz/solapi/api`.
 
-You can have a look at the available commands in the program using 
-    
-```.\main.py --help``` or ```.\main.py -h```
+## Usage
+Run `python main.py` with one or more of the options below. Options can be combined (`python main.py -t -m -z`).
 
+| Command   | Arguments | Description |
+|-----------|-----------|-------------|
+| Help      | `-h`, `--help` | Shows all available options. |
+| Timetable | `-t`, `--timetable` | Timetable for the current week (the following week on weekends), including school events and substitutions. Columns follow the lessons your school actually has. |
+|           | `-w N`, `--week N` | Shifts the timetable by N weeks (`1` = next week, `-1` = last week). |
+| Marks     | `-m`, `--marks` | Marks for each subject with averages; the class average is shown when the school publishes it. |
+| Absences  | `-a`, `--absences` | Absences in the current semester: by day, by subject and in total. |
+| Homework  | `-u`, `--homework` | Homework from the homework module. Many schools send homework as messages instead, so an empty list does not mean there is none. |
+| Report    | `-r`, `--report` | Semester reports (certificates) with final marks. |
+| Messages  | `-z`, `--messages` | Received messages with index numbers; unread ones and attachments are marked. |
+|           | `--days N` | Messages from the last N days (default 31). |
+|           | `--unread` | Only unread messages. |
+| Message   | `-k N`, `--message N` | Full text of message number N from the list above (use the same `--days`/`--unread`). Reading a message here does not mark it as read. |
+| Children  | `--children` | Parent accounts: lists the children on the account. |
+|           | `-c CHILD`, `--child CHILD` | Parent accounts: only this child, given by its number or a part of its name (`-c 2`, `-c petr`). Without it everything is printed for every child. |
 
+The exit code is `0` on success and `1` when anything failed; a failing section (for example a module your school has switched off) does not stop the others.
+
+## API
+The client talks to the same REST API as the official mobile app. The vendor publishes its OpenAPI specification at <https://aplikace.skolaonline.cz/solapi/swagger/v1/swagger.json>; `api.py` is a thin wrapper around it. The API is not officially supported for third-party apps and may change.
+
+## Tests
+The parsers and printers have offline tests that need no account:
+
+```
+python -m unittest discover tests
+```
 
 ## Contributing
 If you want to contribute to the project, you can fork the repository and make a pull request. We will review the pull request and merge it if it is good.

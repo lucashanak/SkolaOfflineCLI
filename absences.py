@@ -1,94 +1,47 @@
-import requests
-from dataclasses import dataclass
-import json
-import token_handler
-import time
+"""Absence za aktuální pololetí."""
+
 import datetime
+from dataclasses import dataclass
+from typing import Optional
+
+import api
 
 
-# getuje data o absencích a vrací json jako text (string)
-def get_absences_download(user):
-    r = requests.get(
-        f"https://aplikace.skolaonline.cz/solapi/api/v1/absences/inPeriod",
-        headers={"Authorization": f"Bearer {token_handler.get_token_from_file()}"},
-        params={
-            "dateFrom": date_from(),
-            "dateTo": date_to(),
-        },
-    )
-    # if unauthorized or bad credentials tries to get a new token from the refresh token
-    if r.status_code == 401 or r.status_code == 400:
-        token_handler.token_login()
-        r = requests.get(
-            f"https://aplikace.skolaonline.cz/solapi/api/v1/absences/inPeriod",
-            headers={
-                "Authorization": f"Bearer {token_handler.get_token_from_refresh_token()}"
-            },
-            params={
-                "dateFrom": date_from(),
-                "dateTo": date_to(),
-            },
-        )
-        if r.status_code == 401 or r.status_code == 400:
-            raise Exception(
-                "Something about your login went wrong. Check your credentials."
-            )
+def semester_start(today=None):
+    """První den probíhajícího pololetí.
 
-    return r.text
+    1. pololetí běží od 1. 9. do konce ledna (leden tedy patří k září
+    předchozího kalendářního roku), 2. pololetí od 1. 2.
+    """
+    today = today or datetime.date.today()
+    if today.month >= 9:
+        return datetime.date(today.year, 9, 1)
+    if today.month == 1:
+        return datetime.date(today.year - 1, 9, 1)
+    return datetime.date(today.year, 2, 1)
 
 
-def get_absences_in_subjects_download(user):
-    r = requests.get(
-        f"https://aplikace.skolaonline.cz/solapi/api/v1/absences/inSubject",
-        headers={"Authorization": f"Bearer {token_handler.get_token_from_file()}"},
-        params={
-            "dateFrom": date_from(),
-            "dateTo": date_to(),
-        },
-    )
-    # if unauthorized or bad credentials tries to get a new token from the refresh token
-    if r.status_code == 401 or r.status_code == 400:
-        token_handler.token_login()
-        r = requests.get(
-            f"https://aplikace.skolaonline.cz/solapi/api/v1/absences/inSubject",
-            headers={
-                "Authorization": f"Bearer {token_handler.get_token_from_refresh_token()}"
-            },
-            params={
-                "dateFrom": date_from(),
-                "dateTo": date_to(),
-            },
-        )
-        if r.status_code == 401 or r.status_code == 400:
-            raise Exception(
-                "Something about your login went wrong. Check your credentials."
-            )
-
-    return r.text
+def _params(student_id, today=None):
+    today = today or datetime.date.today()
+    return {
+        "DateFrom": api.api_date(semester_start(today)),
+        # Do konce dnešního dne, ať nevypadnou dnešní hodiny.
+        "DateTo": api.api_date(
+            datetime.datetime.combine(today, datetime.time(23, 59, 59))
+        ),
+        # Rodič musí říct, o které dítě jde; žákovi parametr nevadí.
+        "studentId": student_id,
+    }
 
 
-# vrací datum podle toho, jestli je druhé pololetí nebo první
-def date_from():
-    today = datetime.date.today()
-    if today.month < 9 and today.month > 2:  # Second half of the year
-        second_semester = datetime.date(today.year, 2, 1)
-        return formated_date(second_semester.strftime("%Y-%m-%d"))
-    else:
-        first_semester = datetime.date(today.year, 9, 1)
-        return formated_date(first_semester.strftime("%Y-%m-%d"))
+def get_absences_download(student_id, today=None):
+    return api.get("absences/inPeriod", _params(student_id, today))
 
 
-# vrací dnešní datum
-def date_to():
-    today = datetime.date.today()
-    return formated_date(today.strftime("%Y-%m-%d"))
+def get_absences_in_subjects_download(student_id, today=None):
+    return api.get("absences/inSubject", _params(student_id, today))
 
 
-def formated_date(date):
-    return time.strftime("%Y-%m-%dT%H:%M:%S.000", time.strptime(date, "%Y-%m-%d"))
-
-
-# class pro den absencí
 @dataclass
 class DayOfAbsences:
     date: str
@@ -119,79 +72,51 @@ class AbsencesInSubject:
     excused: int
     unexcused: int
     notcounted: int
-    # unevaluated: int
-    # unevaluated_with_apology: int
-    allowed_absences: int
-    allowed_percentage: float
+    # None = škola pro předmět žádný limit absence nenastavila
+    allowed_absences: Optional[int]
+    allowed_percentage: Optional[float]
 
 
-# parsuje json absencí
-def absences_parser(jsn, jsn2):
-    jsn = json.loads(jsn)["absences"]
+def absences_parser(in_period, in_subject):
+    """Vrací (dny, předměty, souhrn) z odpovědí inPeriod a inSubject."""
     absences = {}
-
-    for day in jsn:
+    for day in in_period.get("absences") or []:
         absences[day["date"]] = DayOfAbsences(
             day["date"],
-            day["numberOfExcused"],
-            day["numberOfUnexcused"],
-            day["numberOfNotCounted"],
-            day["numberOfUnevaluated"],
-            day["numberOfUnevaluatedWithApology"],
+            day.get("numberOfExcused", 0),
+            day.get("numberOfUnexcused", 0),
+            day.get("numberOfNotCounted", 0),
+            day.get("numberOfUnevaluated", 0),
+            day.get("numberOfUnevaluatedWithApology", 0),
         )
 
-    data = json.loads(jsn2)
-
-    # Parsing individual subjects
     absences_in_subject = {}
-    for subject_info in data["subjects"]:
-        subject = subject_info["subject"]
-        subject_key = subject["name"]
-        absences_in_subject[subject_key] = AbsencesInSubject(
-            subject_name=subject["name"],
-            absences=subject_info["absenceAll"],
-            percentage=subject_info["absenceAllPercentage"],
-            number_of_hours=subject_info["numberOfHours"],
-            excused=subject_info["numberOfExcused"],
-            unexcused=subject_info["numberOfUnexcused"],
-            notcounted=subject_info["numberOfNotCounted"],
-            # unevaluated=subject_info["numberOfUnevaluated"],
-            # unevaluated_with_apology=subject_info["numberOfUnevaluatedWithApology"],
-            allowed_absences=(
-                subject_info["allowedAbsence"]
-                if subject_info["allowedAbsence"] is not None
-                else 0
-            ),  # Handling null values
-            allowed_percentage=(
-                subject_info["allowedAbsencePercentage"]
-                if subject_info["allowedAbsencePercentage"] is not None
-                else 0.0
-            ),  # Handling null values
+    for subject_info in in_subject.get("subjects") or []:
+        subject = subject_info.get("subject") or {}
+        name = subject.get("name") or "?"
+        # Klíčem je ID – dva předměty se stejným názvem se nesmí přepsat.
+        key = subject.get("id") or f"{name}#{len(absences_in_subject)}"
+        absences_in_subject[key] = AbsencesInSubject(
+            subject_name=name,
+            absences=subject_info.get("absenceAll", 0),
+            percentage=subject_info.get("absenceAllPercentage", 0.0),
+            number_of_hours=subject_info.get("numberOfHours", 0),
+            excused=subject_info.get("numberOfExcused", 0),
+            unexcused=subject_info.get("numberOfUnexcused", 0),
+            notcounted=subject_info.get("numberOfNotCounted", 0),
+            allowed_absences=subject_info.get("allowedAbsence"),
+            allowed_percentage=subject_info.get("allowedAbsencePercentage"),
         )
 
-    # Extracting summary information
     summary = Absences(
-        absences=data["summaryAbsenceAll"],
-        hours=data["summaryNumberOfHours"],
-        excused=data["summaryNumberOfExcused"],
-        unexcused=data["summaryNumberOfUnexcused"],
-        notcounted=data["summaryNumberOfNotCounted"],
-        unevaluated=data["summaryNumberOfUnevaluated"],
-        unevaluated_with_apology=data["summaryNumberOfUnevaluatedWithApology"],
+        absences=in_subject.get("summaryAbsenceAll", 0),
+        hours=in_subject.get("summaryNumberOfHours", 0),
+        excused=in_subject.get("summaryNumberOfExcused", 0),
+        unexcused=in_subject.get("summaryNumberOfUnexcused", 0),
+        notcounted=in_subject.get("summaryNumberOfNotCounted", 0),
+        unevaluated=in_subject.get("summaryNumberOfUnevaluated", 0),
+        unevaluated_with_apology=in_subject.get(
+            "summaryNumberOfUnevaluatedWithApology", 0
+        ),
     )
-
     return absences, absences_in_subject, summary
-
-
-if __name__ == "__main__":
-    pass
-    # import user_handler
-    # import requests
-    # import token_handler
-    # import json
-    # import datetime
-    # import time
-
-    # user = user_handler.User()
-    # user.get_data()
-    # absences_parser(get_absences_download(user))

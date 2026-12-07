@@ -1,87 +1,63 @@
-from dataclasses import dataclass
-import requests
-import token_handler
-import json
+"""Průběžné hodnocení (známky) po předmětech."""
+
+from dataclasses import dataclass, field
+
+import api
 
 
-# getter známek z api, vrací json jako text (string)
-def get_marks_download(user):
-    r = requests.get(
-        f"https://aplikace.skolaonline.cz/solapi/api/v1/students/{user.personid}/marks/bySubject",
-        headers={"Authorization": f"Bearer {token_handler.get_token_from_file()}"},
+def get_marks_download(student_id, school_year_id=None):
+    return api.get(
+        f"students/{student_id}/marks/bySubject", {"SchoolYearId": school_year_id}
     )
 
-    # if unauthorized or bad credentials tries to get a new token from the refresh token
-    if r.status_code == 401 or r.status_code == 400:
-        token_handler.token_login()
-        r = requests.get(
-            f"https://aplikace.skolaonline.cz/solapi/api/v1/students/{user.personid}/marks/bySubject",
-            headers={"Authorization": f"Bearer {token_handler.get_token_from_file()}"},
-        )
-        if r.status_code == 401 or r.status_code == 400:
-            raise Exception(
-                "Something about your login went wrong. Check your credentials."
-            )
 
-    return r.text
-
-
-# class pro známky v jednotlivých předmětech
-class MarksInSubject:
-    def __init__(self, subject_name, marks_avg):
-        self.subject_name = subject_name
-        self.marks = []
-        self.marks_avg = marks_avg
-
-
-# class pro známku
+@dataclass
 class Mark:
-    def __init__(self, mark_date, theme, markText, weight, class_average):
-        self.mark_date = mark_date
-        self.theme = theme
+    mark_date: str
+    theme: str
+    mark_text: str
+    weight: float
+    class_average: str = None
+    verbal: str = None
+    mark_type: str = None
+
+    @property
+    def mark_value(self):
+        """Známka jako číslo, pokud to číslo je (jinak None – body, N, 1- …)."""
         try:
-            self.mark_value = int(markText)
-        except:
-            self.mark_value = None
-        self.weight = float(weight)
-        self.class_average = class_average
+            return int(self.mark_text)
+        except (TypeError, ValueError):
+            return None
 
 
-# parsuje json známek
-def all_marks_parser(jsn):
-    jsn = json.loads(jsn)["subjects"]
-    # jsn = jsn[0]
-    marks = []
-    for subject in jsn:
-        marks_in_subject = MarksInSubject(
-            subject["subject"]["name"], subject["averageText"]
+@dataclass
+class MarksInSubject:
+    subject_name: str
+    marks_avg: str
+    marks: list = field(default_factory=list)
+
+
+def all_marks_parser(data):
+    """Převede odpověď ``marks/bySubject``. Chybějící pole nejsou chyba –
+    třeba průměr třídy posílají jen některé školy."""
+    result = []
+    for subject in data.get("subjects") or []:
+        info = subject.get("subject") or {}
+        in_subject = MarksInSubject(
+            info.get("name") or info.get("abbrev") or "?",
+            subject.get("averageText") or "",
         )
-        for mark in subject["marks"]:
-            marks_in_subject.marks.append(
+        for mark in subject.get("marks") or []:
+            in_subject.marks.append(
                 Mark(
-                    mark["markDate"],
-                    mark["theme"],
-                    mark["markText"],
-                    mark["weight"],
-                    mark["classAverage"],
+                    mark_date=mark.get("markDate"),
+                    theme=mark.get("theme") or "",
+                    mark_text=mark.get("markText"),
+                    weight=mark.get("weight"),
+                    class_average=mark.get("classAverage"),
+                    verbal=mark.get("verbalEvaluation"),
+                    mark_type=mark.get("type"),
                 )
             )
-
-        marks.append(marks_in_subject)
-    return marks
-
-
-if __name__ == "__main__":
-    import user_handler
-    import requests
-    import token_handler
-    import json
-
-    user = user_handler.User()
-    user.get_data()
-    # get_marks_download(user)
-
-    print(get_marks_download(user))
-
-    # all_marks_parser(open('marks_response.json', 'r').read())
-    pass
+        result.append(in_subject)
+    return result

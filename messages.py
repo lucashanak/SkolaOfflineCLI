@@ -1,103 +1,69 @@
-from dataclasses import dataclass
-import requests
-from datetime import datetime
-import token_handler
-import json
-import time
+"""Přijaté zprávy."""
+
+import datetime
+from dataclasses import dataclass, field
+
+from bs4 import BeautifulSoup
+
+import api
 
 
-# getter zpráv
-def get_messages_download(user):
-    r = requests.get(
-        f"https://aplikace.skolaonline.cz/solapi/api/v1/messages/received",
-        headers={"Authorization": f"Bearer {token_handler.get_token_from_file()}"},
-        params={
-            "dateFrom": formated_date(
-                time.time() - 60 * 60 * 24 * 31
-            ),  # 31 dní => zprávy za poslední měsíc
-            "dateTo": formated_date(time.time()),
+def get_messages_download(days=31, unread_only=False, now=None):
+    """Zprávy za posledních ``days`` dní, nejnovější první."""
+    now = now or datetime.datetime.now()
+    return api.get(
+        "messages/received",
+        {
+            "DateFrom": api.api_date(now - datetime.timedelta(days=days)),
+            "DateTo": api.api_date(now),
+            "MessageReadStatus": "notRead" if unread_only else None,
         },
     )
-    # if unauthorized or bad credentials tries to get a new token from the refresh token
-    if r.status_code == 401 or r.status_code == 400:
-        token_handler.token_login()
-        r = requests.get(
-            f"https://aplikace.skolaonline.cz/solapi/api/v1/messages/received",
-            headers={"Authorization": f"Bearer {token_handler.get_token_from_file()}"},
-            params={
-                "dateFrom": formated_date(
-                    time.time() - 60 * 60 * 24 * 31
-                ),  # 31 dní => zprávy za poslední měsíc
-                "dateTo": formated_date(time.time()),
-            },
-        )
-        if r.status_code == 401 or r.status_code == 400:
-            raise Exception(
-                "Something about your login went wrong. Check your credentials."
-            )
-
-    # # print(r.text)
-    # txt = r.text
-    # txt = json.loads(txt)
-    # for msg in txt['messages']:
-    #     print(msg['title'])
-
-    return r.text  # vrací json odpověd jako text (string)
 
 
-# class pro zprávy
 @dataclass
 class Message:
-    send_date = str
-    read = bool
-    sender = str
-    attachments = list  # todo so it actually works
-    title = str
-    text = str
-    message_id = str
+    message_id: str = ""
+    sent: datetime.datetime = None
+    read: bool = True
+    sender: str = ""
+    involve: str = ""
+    title: str = ""
+    text: str = ""
+    attachments: list = field(default_factory=list)
+
+    @property
+    def send_date(self):
+        return f"{self.sent.day}. {self.sent.month}. {self.sent.year}" if self.sent else ""
+
+    @property
+    def plain_text(self):
+        """Tělo zprávy bez HTML, odstavce oddělené jedním prázdným řádkem."""
+        soup = BeautifulSoup(self.text or "", "html.parser")
+        lines = [line.strip() for line in soup.get_text("\n").splitlines()]
+        out = []
+        for line in lines:
+            if line or (out and out[-1]):
+                out.append(line)
+        return "\n".join(out).strip()
 
 
-# parsuje json zpráv
-def message_parser(jsn):
-    jsn = json.loads(jsn)["messages"]
+def message_parser(data):
     messages = []
-    for message in jsn:
-        messag = Message()
-        # Parse the sentDate string into a datetime object assuming it's in ISO 8601 format
-        sent_date_str = message["sentDate"]
-        sent_date = datetime.strptime(
-            sent_date_str, "%Y-%m-%dT%H:%M:%S.%f"
-        )  # Adjust the format as necessary
-        messag.send_date = sent_date.strftime("%m-%d-%Y")
-        messag.read = message["read"]
-        messag.sender = message["sender"]["name"]
-        messag.attachments = str(message["attachments"])
-        messag.title = message["title"]
-        messag.text = message["text"]
-        messag.message_id = message["id"]
-        messages.append(messag)
-
+    for raw in data.get("messages") or []:
+        messages.append(
+            Message(
+                message_id=raw.get("id") or "",
+                sent=api.parse_date(raw.get("sentDate")),
+                read=bool(raw.get("read")),
+                sender=(raw.get("sender") or {}).get("name") or "",
+                involve=raw.get("involve") or "",
+                title=raw.get("title") or "",
+                text=raw.get("text") or "",
+                attachments=[
+                    a.get("nameUser") or a.get("name") or "?"
+                    for a in raw.get("attachments") or []
+                ],
+            )
+        )
     return messages
-
-
-# formátuje datum
-def formated_date(date):
-    date = float(date)
-    return datetime.fromtimestamp(date).strftime("%Y-%m-%dT%H:%M:%S.000")
-
-
-# tato funkce se spustí pokud spustíš messages.py
-
-if __name__ == "__main__":
-    # import requests
-    # import token_handler
-    # import json
-    # import user_handler
-    # import time
-    # import datetime
-
-    # user = user_handler.User()
-    # user.get_data()
-
-    # printy.print_messages(message_parser(get_messages_download(user)))¨
-    pass

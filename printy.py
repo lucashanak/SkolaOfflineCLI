@@ -1,66 +1,130 @@
-from tabulate import tabulate
+"""Výpis dat do terminálu."""
+
+import textwrap
+
 import pyfiglet
-import datetime
-import messages
-from bs4 import BeautifulSoup
+from tabulate import tabulate
 
-# třída pro printování
+import api
+
+DNY = ["Po", "Út", "St", "Čt", "Pá", "So", "Ne"]
+CELL_WIDTH = 14
 
 
-def print_modules(modules):
-    for x, module in enumerate(modules):
-        module = module["module"]
-        print(f"{x}: {module['moduleId']:<10}")
-        # print(f"{x}: {module['moduleName']:<50} {module['moduleId']:<10}")
+def _table(rows, **kwargs):
+    return tabulate(rows, tablefmt="fancy_grid", **kwargs)
 
+
+def _date(text, year=False):
+    """Datum z API jako „7. 12.“ (nebo „7. 12. 2026“)."""
+    parsed = api.parse_date(text) if isinstance(text, str) else text
+    if parsed is None:
+        return ""
+    return f"{parsed.day}. {parsed.month}." + (f" {parsed.year}" if year else "")
+
+
+def _value(value, empty="-"):
+    return empty if value is None or value == "" else value
+
+
+def print_heading(text):
     print()
+    print(f"\033[1m{'=' * 12} {text} {'=' * 12}\033[0m")
 
 
-# print rozvrhu v tabulce
+def print_children(user):
+    rows = [["č.", "jméno", "třída"]]
+    for index, student in enumerate(user.students, start=1):
+        rows.append([index, student.name, student.class_name])
+    print(_table(rows))
+
+
+# rozvrh ---------------------------------------------------------------------
+
+
+def _lesson_text(lesson):
+    if lesson.is_event:
+        title = lesson.lesson_title or lesson.type_name or lesson.lesson_type or "?"
+        lines = textwrap.wrap(title, CELL_WIDTH) or [title]
+    else:
+        lines = [lesson.subject_abbrev + ("*" if lesson.changed else "")]
+        if lesson.classroom_abbrev:
+            lines.append(lesson.classroom_abbrev)
+    if lesson.teacher_abbr:
+        lines.extend(textwrap.wrap(lesson.teacher_abbr, CELL_WIDTH))
+    return "\n".join(lines)
+
+
+def _column(timetable, lesson_id, begin=""):
+    for index, period in enumerate(timetable.periods):
+        if period.id == lesson_id:
+            return index
+    # Neznámé ID hodiny – zkusíme ji zařadit podle času začátku.
+    if begin:
+        for index, period in enumerate(timetable.periods):
+            if period.begin == begin:
+                return index
+    return None
+
+
 def print_timetable(timetable):
-    week_array = [None] * 5
-    dny = ["Po", "Út", "St", "Čt", "Pá"]
-    for indx, day in enumerate(timetable):
-        day_array = [""] * 9
-        day_array[0] = dny[indx]
-        for lesson in day:
-            if len(lesson.classroom_abbrev) > 15:
-                classroom_abbrev = "\n".join(
-                    [
-                        lesson.classroom_abbrev[i : i + 15]
-                        for i in range(0, len(lesson.classroom_abbrev), 15)
-                    ]
-                )
-            else:
-                classroom_abbrev = lesson.classroom_abbrev
+    """Tabulka dny × vyučovací hodiny. Sloupce se berou z hodin, které škola
+    opravdu má (včetně nulté nebo deváté), prázdné okraje se oříznou."""
+    if not timetable.days:
+        print("Na tento týden není v rozvrhu nic.")
+        return
 
-            classroom_abbrev = "\n".join(classroom_abbrev.split(" "))
+    grid = []
+    unplaced = []
+    used = set()
+    for day in timetable.days:
+        cells = [[] for _ in timetable.periods]
+        for lesson in day.lessons:
+            first = _column(timetable, lesson.lesson_from, lesson.begin)
+            last = _column(timetable, lesson.lesson_to)
+            if first is None:
+                unplaced.append((day, lesson))
+                continue
+            if last is None or last < first:
+                last = first
+            text = _lesson_text(lesson)
+            for index in range(first, last + 1):
+                cells[index].append(text)
+                used.add(index)
+        grid.append(cells)
 
-            if lesson.subject_abbrev is None:
-                lesson.subject_abbrev = ""
-            if lesson.teacher_abbr is None:
-                lesson.teacher_abbr = ""
-            lesson_text = (
-                lesson.subject_abbrev
-                + "\n"
-                + classroom_abbrev
-                + "\n"
-                + lesson.teacher_abbr
+    first_day, last_day = timetable.days[0].date, timetable.days[-1].date
+    print(f"Týden {_date(first_day)} – {_date(last_day, year=True)}")
+
+    if used:
+        columns = range(min(used), max(used) + 1)
+        header = [""] + [
+            "\n".join(
+                part
+                for part in (timetable.periods[i].caption, timetable.periods[i].begin)
+                if part
             )
-            # print(lesson.lesson_from, lesson.lesson_to)
-            day_array[int(lesson.lesson_from)] = lesson_text
-            day_array[int(lesson.lesson_to)] = lesson_text
+            for i in columns
+        ]
+        rows = [header]
+        for day, cells in zip(timetable.days, grid):
+            label = f"{DNY[day.date.weekday()]}\n{_date(day.date)}"
+            rows.append([label] + ["\n──\n".join(cells[i]) for i in columns])
+        print(_table(rows))
+        if any(lesson.changed for day in timetable.days for lesson in day.lessons):
+            print("* suplování")
+    elif not unplaced:
+        print("Žádná výuka.")
 
-        week_array[indx] = day_array
-
-    week_array.insert(0, ["", "1", "2", "3", "4", "5", "6", "7", "8"])
-
-    print(tabulate(week_array, tablefmt="fancy_grid"))
+    for day, lesson in unplaced:
+        text = _lesson_text(lesson).replace("\n", " ")
+        print(f"{DNY[day.date.weekday()]} {_date(day.date)} {lesson.begin}: {text}")
 
 
-# print absencí v tabulce
+# absence --------------------------------------------------------------------
+
+
 def print_absences(absences, absences_in_subject, summary):
-
     day_array = [
         [
             "datum",
@@ -68,14 +132,13 @@ def print_absences(absences, absences_in_subject, summary):
             "neomluveno",
             "nezapočítáno",
             "nevyhodnoceno",
-            "nevyhodnoceno_s_omluvou",
+            "nevyhodnoceno\ns omluvou",
         ]
     ]
-    for date, day in absences.items():
-        date = datetime.datetime.strptime(day.date.split("T")[0], "%Y-%m-%d")
+    for day in absences.values():
         day_array.append(
             [
-                date.strftime("%m-%d-%Y"),
+                _date(day.date, year=True),
                 day.excused,
                 day.unexcused,
                 day.notcounted,
@@ -83,8 +146,10 @@ def print_absences(absences, absences_in_subject, summary):
                 day.unevaluated_with_apology,
             ]
         )
-
-    print(tabulate(day_array, tablefmt="fancy_grid"))
+    if len(day_array) > 1:
+        print(_table(day_array))
+    else:
+        print("V tomto pololetí žádná absence.")
 
     subject_array = [
         [
@@ -95,123 +160,173 @@ def print_absences(absences, absences_in_subject, summary):
             "omluveno",
             "neomluveno",
             "nezapočítáno",
-            # "nevyhodnoceno",
-            # "nevyhodnoceno_s_omluvou",
-            "povolené absence",
-            "povolené procenta",
+            "povolená\nabsence",
+            "povolená\nprocenta",
         ]
     ]
-    for (
-        subject_name,
-        absences_instance,
-    ) in absences_in_subject.items():  # Iterate over items
+    for item in absences_in_subject.values():
         subject_array.append(
             [
-                subject_name,  # Use the key directly
-                absences_instance.absences,
-                absences_instance.percentage,
-                absences_instance.number_of_hours,
-                absences_instance.excused,
-                absences_instance.unexcused,
-                absences_instance.notcounted,
-                # absences_instance.unevaluated,
-                # absences_instance.unevaluated_with_apology,
-                absences_instance.allowed_absences,
-                absences_instance.allowed_percentage,
+                item.subject_name,
+                item.absences,
+                item.percentage,
+                item.number_of_hours,
+                item.excused,
+                item.unexcused,
+                item.notcounted,
+                _value(item.allowed_absences),
+                _value(item.allowed_percentage),
             ]
         )
-    print(tabulate(subject_array, tablefmt="fancy_grid"))
+    if len(subject_array) > 1:
+        print(_table(subject_array))
 
-    summary_array = [
-        [
-            "absence",
-            "počet hodin",
-            "omluveno",
-            "neomluveno",
-            "nezapočítáno",
-            "nevyhodnoceno",
-            "nevyhodnoceno_s_omluvou",
-        ],
-    ]
-    summary_array.append(
-        [
-            summary.absences,
-            summary.hours,
-            summary.excused,
-            summary.unexcused,
-            summary.notcounted,
-            summary.unevaluated,
-            summary.unevaluated_with_apology,
-        ]
+    print(
+        _table(
+            [
+                [
+                    "absence celkem",
+                    "počet hodin",
+                    "omluveno",
+                    "neomluveno",
+                    "nezapočítáno",
+                    "nevyhodnoceno",
+                    "nevyhodnoceno\ns omluvou",
+                ],
+                [
+                    summary.absences,
+                    summary.hours,
+                    summary.excused,
+                    summary.unexcused,
+                    summary.notcounted,
+                    summary.unevaluated,
+                    summary.unevaluated_with_apology,
+                ],
+            ]
+        )
     )
 
-    print(tabulate(summary_array, tablefmt="fancy_grid"))
 
-
-# print známek v tabulce s fancy názvy předmětů
+# známky ---------------------------------------------------------------------
 
 
 def print_marks(marks_in_subject):
+    without_marks = []
+    printed = False
     for subject in marks_in_subject:
-        # print(pyfiglet.figlet_format(subject.subject_name, width=100))
+        if not subject.marks:
+            without_marks.append(subject.subject_name)
+            continue
+        printed = True
+        show_average = any(mark.class_average for mark in subject.marks)
         print()
         print(f"\033[1m{subject.subject_name.upper()}\033[0m")
-        print("Průměr: ", subject.marks_avg)
-        mark_array = [["indx", "datum", "název", "mark", "váha", "avg"]]
-        for indx, mark in enumerate(subject.marks):
-            mark_date = datetime.datetime.strptime(
-                mark.mark_date.split("T")[0], "%Y-%m-%d"
-            )  # Convert mark_date to datetime object
-            arr = [
+        print("Průměr: ", _value(subject.marks_avg))
+        header = ["č.", "datum", "téma", "známka", "váha"]
+        if show_average:
+            header.append("průměr třídy")
+        mark_array = [header]
+        for indx, mark in enumerate(subject.marks, start=1):
+            row = [
                 indx,
-                mark_date.strftime("%m-%d"),  # Use mark_date instead of mark.mark_date
-                mark.theme,
-                mark.mark_value,
-                mark.weight,
-                mark.class_average,
+                _date(mark.mark_date),
+                mark.theme or _value(mark.mark_type, ""),
+                _value(mark.mark_text or mark.verbal),
+                _value(mark.weight),
             ]
-            mark_array.append(arr)
-        print(tabulate(mark_array, tablefmt="fancy_grid"))
+            if show_average:
+                row.append(_value(mark.class_average))
+            mark_array.append(row)
+        print(_table(mark_array, maxcolwidths=[None, None, 40, 30, None, None]))
+
+    if not printed:
+        print("Zatím žádné známky.")
+    elif without_marks:
+        print()
+        print("Bez známek: " + ", ".join(without_marks))
+
+
+# zprávy ---------------------------------------------------------------------
 
 
 def print_messages(messages):
-    prnt = [["", "send_date", "sender", "title"]]
-    for indx, message in enumerate(messages):
+    if not messages:
+        print("Žádné zprávy.")
+        return
+    prnt = [["č.", "", "datum", "odesílatel", "týká se", "předmět"]]
+    for indx, message in enumerate(messages, start=1):
+        flags = ("●" if not message.read else " ") + ("📎" if message.attachments else "")
         prnt.append(
             [
-                indx + 1,
+                indx,
+                flags,
                 message.send_date,
                 message.sender,
+                message.involve,
                 message.title,
             ]
         )
+    print(_table(prnt, maxcolwidths=[None, None, None, 28, 18, 50]))
+    unread = sum(not message.read for message in messages)
+    print(f"● nepřečtené ({unread} z {len(messages)}), 📎 s přílohou")
 
-    print(tabulate(prnt, tablefmt="fancy_grid"))
+
+def print_one_message(messages, indx):
+    """Vypíše zprávu s pořadovým číslem ``indx`` (od 1) ze seznamu zpráv."""
+    if not 1 <= indx <= len(messages):
+        raise ValueError(
+            f"Zpráva č. {indx} neexistuje – v seznamu jich je {len(messages)}."
+        )
+    message = messages[indx - 1]
+    print(f"Od:      {message.sender}")
+    print(f"Datum:   {message.send_date}")
+    if message.involve:
+        print(f"Týká se: {message.involve}")
+    print(f"Předmět: {message.title}")
+    if message.attachments:
+        print(f"Přílohy: {', '.join(message.attachments)}")
+    print()
+    print(message.plain_text)
 
 
-# todo bugged when message index 0, returns blank
-def print_one_message(user, indx):
-    message = messages.message_parser(messages.get_messages_download(user))[indx - 1]
-    print(f"From: {message.sender}")
-    print(f"Date: {message.send_date}")
-    print(f"Title: {message.title}")
-    soup = BeautifulSoup(message.text, "html.parser")
-    text = soup.get_text()
-    print(f"Text: {text}")
+# úkoly ----------------------------------------------------------------------
+
+
+def print_homework(homeworks):
+    if not homeworks:
+        print("V modulu Úkoly nic není.")
+        print("(Některé školy modul nepoužívají a úkoly posílají zprávami – zkus -z.)")
+        return
+    rows = [["zadáno", "termín", "předmět", "úkol", "zadání", "stav"]]
+    for hw in homeworks:
+        task = hw.content
+        if hw.attachments:
+            task = (task + "\n" if task else "") + "📎 " + ", ".join(hw.attachments)
+        state = hw.state + (f" ({hw.evaluation})" if hw.evaluation else "")
+        rows.append(
+            [_date(hw.assigned), _date(hw.due), hw.subject, hw.name, task, state]
+        )
+    print(_table(rows, maxcolwidths=[None, None, None, 28, 50, 20]))
+
+
+# vysvědčení -----------------------------------------------------------------
 
 
 def print_report(report):
+    if not report:
+        print("Zatím žádné vysvědčení.")
+        return
     grade_array = [
         [
-            "jméno",
             "ročník",
-            "semestr",
+            "školní rok",
+            "pololetí",
             "uzavřeno",
             "prospěch",
             "průměr",
+            "absence",
             "omluveno",
             "neomluveno",
-            "nezapočítáno",
         ]
     ]
     for grade in report:
@@ -220,50 +335,25 @@ def print_report(report):
                 grade.grade_name,
                 grade.year,
                 grade.semester,
-                grade.closed,
+                "ano" if grade.closed else "ne",
                 grade.achievment_text,
-                grade.average,
-                grade.absent_hours,
-                grade.excused_hours,
-                grade.unexcused_hours,
+                _value(grade.average),
+                _value(grade.absent_hours),
+                _value(grade.excused_hours),
+                _value(grade.unexcused_hours),
             ]
         )
-    print(tabulate(grade_array, tablefmt="fancy_grid"))
+    print(_table(grade_array))
 
     for grade in report:
         print(pyfiglet.figlet_format(grade.grade_name, width=180))
-        print("Ročník: ", grade.year)
-        print("Pololetí: ", grade.semester)
-        print("Uzavřeno: ", grade.closed)
-        print("Prospěch: ", grade.achievment_text)
-        print("Průměr: ", grade.average)
-        print("Absence: ", grade.absent_hours)
-        print("Omluvené: ", grade.excused_hours)
-        print("Neomluvené: ", grade.unexcused_hours)
-        print("Nezapočítané: ", grade.unexcused_hours)
+        print("Školní rok: ", grade.year)
+        print("Pololetí:   ", grade.semester)
+        print("Uzavřeno:   ", "ano" if grade.closed else "ne")
+        print("Prospěch:   ", grade.achievment_text)
+        print("Průměr:     ", _value(grade.average))
+        print("Absence:    ", _value(grade.absent_hours))
+        print("Omluvené:   ", _value(grade.excused_hours))
+        print("Neomluvené: ", _value(grade.unexcused_hours))
         print("Známky: ")
-        mark_array = []
-        for mark in grade.marks:
-            arr = [mark.subject_name, mark.mark]
-            mark_array.append(arr)
-        print(tabulate(mark_array, tablefmt="fancy_grid"))
-
-
-# def main():
-# import marks
-# import user_handler
-# import requests
-# import pyfiglet
-
-# user = user_handler.User()
-# user.get_data()
-
-# print_absences(absences.absences_parser(absences.get_absences_download(user)))
-# user =
-# print_timetable(timetable.timetable_week_parser(timetable.get_timetable(user)))
-# # timetabl = timetable.timetable_week_parser(open('timetable_response.json', 'r').read())
-# print_timetable(timetabl)
-
-
-if __name__ == "__main__":
-    pass
+        print(_table([[mark.subject_name, mark.mark] for mark in grade.marks]))
